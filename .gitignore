@@ -1,0 +1,36 @@
+# Virtual Environments
+.venv/
+venv/
+**/venv/
+**/.venv/
+
+# Node dependencies
+node_modules/
+**/node_modules/
+
+# Python cache & build
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+dist/
+
+# Environment variables / Secrets
+.env
+.env.*
+!.env.example
+
+# IDE / Editor config
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Frontend build output
+frontend/dist/
+frontend/dist-ssr/
