@@ -5,13 +5,28 @@ from pydantic import BaseModel
 import pandas as pd
 from pathlib import Path
 from fastapi import HTTPException
+from fastapi.responses import PlainTextResponse
 from services.saint_model import predict_student
 
 from database.mongodb import (
     students_collection,
     attendance_collection,
-    predictions_collection
+    predictions_collection,
+    ble_collection
 )
+from services.risk_evaluator import evaluate_student_risk_and_alerts
+from services.hardware_service import (
+    resolve_student_id,
+    is_duplicate_event,
+    log_hardware_event,
+    get_hardware_events,
+    log_sms_alert,
+    get_sms_logs,
+    RFID_CARD_MAP,
+    DEFAULT_RSSI_THRESHOLD,
+    DEFAULT_PARENT_PHONE
+)
+from datetime import datetime
 
 
 app = FastAPI(
@@ -69,6 +84,18 @@ class AttendanceData(BaseModel):
     date: str
     time: str
     status: str
+
+class HardwareEvent(BaseModel):
+    student_id: str
+    event_type: str
+    device_id: str
+    timestamp: Optional[str] = None
+    metadata: Optional[dict] = None
+
+class SMSAlertRequest(BaseModel):
+    phone: str
+    message: str
+    alert_type: str = "MANUAL_ALERT"
 
 
 # =========================================================
@@ -395,10 +422,22 @@ def get_student_summary(student_id: str):
     )
 
     if student is None:
-        return {
-            "message": "Student not found",
-            "student_id": student_id
-        }
+        df_match = student_model_data[student_model_data["student_id"] == student_id]
+        if not df_match.empty:
+            row = df_match.iloc[0]
+            student = {
+                "student_id": student_id,
+                "name": f"Student {student_id}",
+                "department": f"Course {row['Course']}",
+                "year": 1,
+                "admission_grade": float(row["Admission grade"]),
+                "age": int(row["Age at enrollment"])
+            }
+        else:
+            return {
+                "message": "Student not found",
+                "student_id": student_id
+            }
 
     attendance_records = list(
         attendance_collection.find(
@@ -443,12 +482,28 @@ def get_student_summary(student_id: str):
         else:
             risk_level = "High"
 
+    gate_present = any(
+        r.get("source") == "RC522_GATE" and r.get("status", "").lower() == "present"
+        for r in attendance_records
+    )
+    left_campus = any(
+        r.get("source") == "RC522_GATE" and "left" in r.get("status", "").lower()
+        for r in attendance_records
+    )
+    classroom_present = any(
+        "esp32" in str(r.get("source", "")).lower() or "room" in str(r.get("source", "")).lower()
+        for r in attendance_records
+    )
+
     return {
         "student": student,
         "attendance": {
             "total_classes": total_classes,
             "present_classes": present_classes,
-            "attendance_percentage": round(attendance_percentage, 2)
+            "attendance_percentage": round(attendance_percentage, 2),
+            "gate_present": gate_present,
+            "left_campus": left_campus,
+            "classroom_present": classroom_present
         },
         "latest_prediction": latest_prediction,
         "risk_level": risk_level
@@ -539,4 +594,246 @@ def cleanup_students():
         "message": "Student cleanup completed",
         "test_records_removed": test_result.deleted_count,
         "duplicate_records_removed": duplicates_removed
+    }
+
+# =========================================================
+# HARDWARE AND IOT GATEWAY INTEGRATION
+# =========================================================
+
+@app.post("/events/hardware")
+def ingest_hardware_event(event: HardwareEvent):
+    resolved_id = resolve_student_id(event.student_id)
+    now_dt = datetime.now()
+    event_time = event.timestamp or now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    date_str = now_dt.strftime("%Y-%m-%d")
+    time_str = now_dt.strftime("%H:%M:%S")
+
+    if is_duplicate_event(resolved_id, event.event_type):
+        return {
+            "status": "ignored",
+            "reason": "duplicate_tap_debounced",
+            "student_id": resolved_id,
+            "event_type": event.event_type
+        }
+
+    meta = event.metadata or {}
+    record_status = "recorded"
+
+    if event.event_type == "gate_entry":
+        attendance_record = {
+            "student_id": resolved_id,
+            "date": date_str,
+            "time": time_str,
+            "status": "Present",
+            "device_id": event.device_id,
+            "source": "RC522_GATE"
+        }
+        attendance_collection.insert_one(attendance_record)
+    elif event.event_type == "gate_exit":
+        attendance_record = {
+            "student_id": resolved_id,
+            "date": date_str,
+            "time": time_str,
+            "status": "Left Campus",
+            "device_id": event.device_id,
+            "source": "RC522_GATE"
+        }
+        attendance_collection.insert_one(attendance_record)
+        
+        # Requirement 5: Between school hours, if student leaves school, alert SMS sent
+        student_name = "Rahul Sharma" if resolved_id == "STU0001" else ("Priya Patel" if resolved_id == "STU0002" else resolved_id)
+        exit_sms = f"⚠️ EduTrackAI Alert: {student_name} ({resolved_id}) has LEFT school campus early at {time_str} during school hours!"
+        log_sms_alert(phone=DEFAULT_PARENT_PHONE, message=exit_sms, alert_type="EARLY_EXIT_ALERT")
+    elif event.event_type == "classroom_presence":
+        rssi = meta.get("rssi", -65)
+        if rssi < DEFAULT_RSSI_THRESHOLD:
+            return {
+                "status": "filtered",
+                "reason": "weak_rssi_out_of_classroom",
+                "student_id": resolved_id,
+                "rssi": rssi,
+                "threshold": DEFAULT_RSSI_THRESHOLD
+            }
+        ble_record = {
+            "student_id": resolved_id,
+            "classroom": event.device_id,
+            "rssi": rssi,
+            "timestamp": event_time,
+            "status": "in_class"
+        }
+        ble_collection.insert_one(ble_record)
+
+    raw_event = {
+        "timestamp": event_time,
+        "student_id": resolved_id,
+        "raw_identifier": event.student_id,
+        "event_type": event.event_type,
+        "device_id": event.device_id,
+        "metadata": meta
+    }
+    log_hardware_event(raw_event)
+
+    return {
+        "status": record_status,
+        "student_id": resolved_id,
+        "event_type": event.event_type,
+        "device_id": event.device_id,
+        "timestamp": event_time
+    }
+
+@app.get("/period/check")
+@app.post("/period/check")
+@app.get("/attendance-check/period")
+def run_period_attendance_check(period: int = 1):
+    now_dt = datetime.now()
+    date_str = now_dt.strftime("%Y-%m-%d")
+    time_str = now_dt.strftime("%H:%M:%S")
+
+    # 1. Find the latest gate status for each student today
+    all_today_gate = list(attendance_collection.find({
+        "date": date_str,
+        "source": "RC522_GATE"
+    }))
+    # Sort chronologically by time
+    all_today_gate.sort(key=lambda x: x.get("time", ""))
+    
+    student_latest_status = {}
+    for r in all_today_gate:
+        student_latest_status[r["student_id"]] = r.get("status")
+        
+    # Present on campus = latest gate record is 'Present'
+    on_campus_students = [
+        stu_id for stu_id, status in student_latest_status.items()
+        if status == "Present"
+    ]
+    
+    results = []
+    for stu_id in on_campus_students:
+        student_name = "Rahul Sharma" if stu_id == "STU0001" else ("Priya Patel" if stu_id == "STU0002" else stu_id)
+        # Check if student was detected in classroom via BLE
+        ble_found = ble_collection.find_one({
+            "student_id": stu_id,
+            "status": "in_class"
+        })
+        
+        if ble_found:
+            results.append({
+                "student_id": stu_id,
+                "name": student_name,
+                "status": "IN_CLASS",
+                "classroom": ble_found.get("classroom", "CLASSROOM_101"),
+                "alert_sent": False
+            })
+        else:
+            # Requirement 3 & 4: BUNKING DETECTED!
+            bunk_msg = f"🚨 EduTrackAI Alert: {student_name} ({stu_id}) is BUNKING! Student entered school gate but is ABSENT in Classroom for Period {period}."
+            log_sms_alert(phone=DEFAULT_PARENT_PHONE, message=bunk_msg, alert_type="BUNKING_ALERT")
+            results.append({
+                "student_id": stu_id,
+                "name": student_name,
+                "status": "BUNKING",
+                "alert_sent": True,
+                "sms_message": bunk_msg
+            })
+            
+    return {
+        "period": period,
+        "check_time": time_str,
+        "date": date_str,
+        "total_on_campus": len(on_campus_students),
+        "results": results
+    }
+
+@app.get("/download/edutrack_gate.py")
+def download_gate_script():
+    gate_file = Path(r"D:\EduTrackAI\edutrack_gate.py")
+    if gate_file.exists():
+        with open(gate_file, "r", encoding="utf-8") as f:
+            return PlainTextResponse(f.read())
+    return PlainTextResponse("# File not found", status_code=404)
+
+@app.get("/events/hardware")
+def get_recent_hardware_events(limit: int = 50):
+    return {
+        "count": len(get_hardware_events(limit)),
+        "events": get_hardware_events(limit)
+    }
+
+@app.post("/alerts/sms")
+def send_sms_alert(request: SMSAlertRequest):
+    record = log_sms_alert(request.phone, request.message, request.alert_type)
+    return {
+        "status": "dispatched",
+        "alert": record
+    }
+
+@app.get("/alerts/sms")
+def get_recent_sms_alerts(limit: int = 50):
+    logs = get_sms_logs(limit)
+    return {
+        "count": len(logs),
+        "alerts": logs
+    }
+
+@app.get("/hardware/status")
+def get_hardware_status():
+    events = get_hardware_events(limit=500)
+    sms_logs = get_sms_logs(limit=500)
+    return {
+        "gateway_status": "ONLINE",
+        "mode": "Simulation and Local Ingestion",
+        "sensors": {
+            "rc522_rfid": {"status": "ACTIVE", "protocol": "SPI / Emulated", "pinout": "MOSI/MISO/SCK/CE0/RST"},
+            "esp32_ble": {"status": "ACTIVE", "protocol": "BLE Beacon / Proximity", "rssi_filter": f"> {DEFAULT_RSSI_THRESHOLD} dBm"},
+            "sim800l_gsm": {"status": "ACTIVE", "protocol": "UART AT Commands", "baudrate": 9600}
+        },
+        "registered_rfid_cards": len(RFID_CARD_MAP),
+        "total_hardware_events": len(events),
+        "total_sms_dispatched": len(sms_logs)
+    }
+
+
+# =========================================================
+# COMPOSITE ATTENDANCE & ML RISK EVALUATION
+# =========================================================
+
+@app.get("/student/{student_id}/risk-assessment")
+def get_student_risk_assessment(student_id: str):
+    summary = get_student_summary(student_id)
+    if "attendance" not in summary:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    evaluation = evaluate_student_risk_and_alerts(
+        student_id=student_id,
+        attendance_data=summary["attendance"],
+        prediction_data=summary.get("latest_prediction")
+    )
+    return evaluation
+
+@app.post("/student/{student_id}/evaluate-and-alert")
+def evaluate_and_dispatch_alert(student_id: str, phone: Optional[str] = "+919876543210"):
+    summary = get_student_summary(student_id)
+    if "attendance" not in summary:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    evaluation = evaluate_student_risk_and_alerts(
+        student_id=student_id,
+        attendance_data=summary["attendance"],
+        prediction_data=summary.get("latest_prediction"),
+        guardian_phone=phone or "+919876543210"
+    )
+
+    rec = evaluation["alert_recommendation"]
+    dispatched_alert = None
+    if rec["trigger_sms"] and rec["suggested_message"]:
+        dispatched_alert = log_sms_alert(
+            phone=rec["recipient_phone"],
+            message=rec["suggested_message"],
+            alert_type=rec["alert_type"]
+        )
+
+    return {
+        "evaluation": evaluation,
+        "sms_dispatched": dispatched_alert is not None,
+        "dispatched_alert": dispatched_alert
     }

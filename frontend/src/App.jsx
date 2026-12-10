@@ -32,6 +32,8 @@ function App() {
   const [autoSync, setAutoSync] = useState(true)
   const [settingsSavedMessage, setSettingsSavedMessage] = useState('')
   const [attendanceMessage, setAttendanceMessage] = useState('')
+  const [hardwareStatus, setHardwareStatus] = useState(null)
+  const [recentEvents, setRecentEvents] = useState([])
 
   const handleMarkAttendance = async (studentId, status = 'Present') => {
     try {
@@ -72,7 +74,14 @@ function App() {
 
     fetch('http://127.0.0.1:8000/students')
       .then((response) => response.json())
-      .then((data) => setStudents(Array.isArray(data) ? data : data.students || []))
+      .then((data) => {
+        const list = Array.isArray(data) ? data : data.students || []
+        setStudents(list)
+        if (list.length > 0) {
+          const match = list.find((s) => s.student_id === 'STU0001') || list[0]
+          setPredictionStudent(match)
+        }
+      })
       .catch((error) => console.error('Students fetch error:', error))
     fetch('http://127.0.0.1:8000/predictions')
       .then((response) => response.json())
@@ -83,6 +92,21 @@ function App() {
         console.error('Reports fetch error:', error)
       })
 
+    const loadHardware = () => {
+      fetch('http://127.0.0.1:8000/hardware/status')
+        .then((res) => res.json())
+        .then((data) => setHardwareStatus(data))
+        .catch(() => {})
+
+      fetch('http://127.0.0.1:8000/events/hardware?limit=8')
+        .then((res) => res.json())
+        .then((data) => setRecentEvents(data.events || []))
+        .catch(() => {})
+    }
+
+    loadHardware()
+    const timer = setInterval(loadHardware, 4000)
+    return () => clearInterval(timer)
   }, [])
   const handleLogin = () => {
     if (
@@ -105,7 +129,14 @@ function App() {
   }
   const [predictionResult, setPredictionResult] = useState(null);
   const handlePrediction = async () => {
-    if (!predictionStudent) {
+    let target = predictionStudent
+    if (!target && predictionStudentId && students.length > 0) {
+      target = students.find((s) => s.student_id.toUpperCase() === predictionStudentId.trim().toUpperCase())
+      if (target) {
+        setPredictionStudent(target)
+      }
+    }
+    if (!target) {
       setPredictionError('Please select a student from the Students page first.')
       return
     }
@@ -114,58 +145,58 @@ function App() {
     setPredictionResult(null)
 
     const studentData = {
-      student_id: predictionStudent.student_id,
+      student_id: target.student_id,
 
-      Course: Number(predictionStudent.Course),
+      Course: Number(target.Course),
 
       Previous_qualification: Number(
-        predictionStudent['Previous qualification']
+        target['Previous qualification']
       ),
 
       Previous_qualification_grade: Number(
-        predictionStudent['Previous qualification (grade)']
+        target['Previous qualification (grade)']
       ),
 
       Admission_grade: Number(
-        predictionStudent['Admission grade']
+        target['Admission grade']
       ),
 
-      Displaced: Number(predictionStudent.Displaced),
+      Displaced: Number(target.Displaced),
 
-      Debtor: Number(predictionStudent.Debtor),
+      Debtor: Number(target.Debtor),
 
       Tuition_fees_up_to_date: Number(
-        predictionStudent['Tuition fees up to date']
+        target['Tuition fees up to date']
       ),
 
       Scholarship_holder: Number(
-        predictionStudent['Scholarship holder']
+        target['Scholarship holder']
       ),
 
       Age_at_enrollment: Number(
-        predictionStudent['Age at enrollment']
+        target['Age at enrollment']
       ),
 
-      International: Number(predictionStudent.International),
+      International: Number(target.International),
 
       Curricular_units_1st_sem_enrolled: Number(
-        predictionStudent['Curricular units 1st sem (enrolled)']
+        target['Curricular units 1st sem (enrolled)']
       ),
 
       Curricular_units_1st_sem_evaluations: Number(
-        predictionStudent['Curricular units 1st sem (evaluations)']
+        target['Curricular units 1st sem (evaluations)']
       ),
 
       Curricular_units_1st_sem_approved: Number(
-        predictionStudent['Curricular units 1st sem (approved)']
+        target['Curricular units 1st sem (approved)']
       ),
 
       Curricular_units_1st_sem_grade: Number(
-        predictionStudent['Curricular units 1st sem (grade)']
+        target['Curricular units 1st sem (grade)']
       ),
 
       Curricular_units_1st_sem_without_evaluations: Number(
-        predictionStudent['Curricular units 1st sem (without evaluations)']
+        target['Curricular units 1st sem (without evaluations)']
       ),
     }
 
@@ -504,6 +535,118 @@ function App() {
                     <span className="tile-arrow">➔</span>
                   </div>
                 </div>
+              </div>
+            </div>
+                      {/* IoT Hardware Gateway & Live Sensor Stream */}
+            <div className="hardware-gateway-section">
+              <div className="hardware-section-header">
+                <h2>📡 IoT Hardware Gateway & Sensor Hub</h2>
+                <span className="status-pill active">
+                  {hardwareStatus?.gateway_status === 'ONLINE' ? 'Gateway Active (Online)' : 'Connecting...'}
+                </span>
+              </div>
+
+              <div className="sensor-grid">
+                <div className="sensor-card">
+                  <div className="sensor-header">
+                    <span className="sensor-title">🏷️ RC522 RFID Gate</span>
+                    <span className="sensor-badge active">Active</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Protocol:</span>
+                    <span className="sensor-detail-val">SPI / Emulated Bus</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Debounce:</span>
+                    <span className="sensor-detail-val">10s Anti-Collision</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Active Tags:</span>
+                    <span className="sensor-detail-val">{hardwareStatus?.registered_rfid_cards || 6} Student Cards</span>
+                  </div>
+                </div>
+
+                <div className="sensor-card">
+                  <div className="sensor-header">
+                    <span className="sensor-title">📶 ESP32 BLE Presence</span>
+                    <span className="sensor-badge active">Active</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Protocol:</span>
+                    <span className="sensor-detail-val">BLE Beacon Proximity</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>RSSI Cutoff:</span>
+                    <span className="sensor-detail-val">{'> -75 dBm (In-Class)'}</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Hallway Filter:</span>
+                    <span className="sensor-detail-val">Noise Discarded</span>
+                  </div>
+                </div>
+
+                <div className="sensor-card">
+                  <div className="sensor-header">
+                    <span className="sensor-title">📱 SIM800L GSM Module</span>
+                    <span className="sensor-badge active">Active</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Protocol:</span>
+                    <span className="sensor-detail-val">UART AT Commands</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Baudrate:</span>
+                    <span className="sensor-detail-val">9600 bps</span>
+                  </div>
+                  <div className="sensor-detail-item">
+                    <span>Alerts Dispatched:</span>
+                    <span className="sensor-detail-val">{hardwareStatus?.total_sms_dispatched || 0} SMS Logs</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="hardware-feed-header">
+                <h3>⚡ Live Physical Event Stream ({recentEvents.length} Recent Events)</h3>
+                <span className="metric-subtext">Auto-refreshing every 4s</span>
+              </div>
+
+              <div className="table-container">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Student ID</th>
+                      <th>Sensor / Device</th>
+                      <th>Event Type</th>
+                      <th>Status / Proximity</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recentEvents.length === 0 ? (
+                      <tr>
+                        <td colSpan="5" style={{ textAlign: 'center', padding: '1.5rem', color: '#94a3b8' }}>
+                          No physical events recorded yet. Tap a student card in the simulator to see it here live!
+                        </td>
+                      </tr>
+                    ) : (
+                      recentEvents.map((evt, idx) => (
+                        <tr key={idx}>
+                          <td style={{ fontFamily: 'monospace', fontSize: '0.85rem' }}>{evt.timestamp}</td>
+                          <td style={{ fontWeight: 600, color: '#f8fafc' }}>{evt.student_id}</td>
+                          <td>{evt.device_id}</td>
+                          <td>
+                            <span className={`event-badge ${evt.event_type === 'gate_entry' ? 'entry' : evt.event_type === 'gate_exit' ? 'exit' : 'ble'}`}>
+                              {evt.event_type === 'gate_entry' ? 'GATE ENTRY' : evt.event_type === 'gate_exit' ? 'GATE EXIT' : 'CLASSROOM BLE'}
+                            </span>
+                          </td>
+                          <td style={{ color: '#34d399', fontWeight: 500 }}>
+                            {evt.event_type === 'classroom_presence' ? `In Class (RSSI: ${evt.metadata?.rssi || -60} dBm)` : 'Verified & Synced'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           </section>

@@ -34,3 +34,19 @@ dist/
 # Frontend build output
 frontend/dist/
 frontend/dist-ssr/
+
+# Backup, firmware binaries, and local runtime logs
+*.bak
+*.log
+esp32_micropython.bin
+Backend/database/local_data/
+esp32_runtime.py
+
+# Ad-hoc local test & scratch scripts
+test_*.py
+debug_check.py
+detect_student_badge.py
+download_firmware.py
+esp32_ble_test.py
+scan_badge.py
+scan_with_names.py
