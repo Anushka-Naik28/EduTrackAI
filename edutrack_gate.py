@@ -1,4 +1,4 @@
-import json, time, threading, urllib.request
+import json, os, time, threading, urllib.request
 from datetime import datetime
 import RPi.GPIO as GPIO
 from RPLCD.i2c import CharLCD
@@ -28,27 +28,91 @@ def show_on_screen(line1, line2=""):
     except Exception as e:
         print(f"  [!] LCD display error: {e}")
 
-BACKEND_URL = "http://10.64.245.49:8000/events/hardware"
+BACKEND_URL = "http://10.32.210.49:8000/events/hardware"
+QUEUE_FILE = "/home/pi/gate_offline_queue.json" if os.path.isdir("/home/pi") else "gate_offline_queue.json"
+_queue_lock = threading.Lock()
 student_state = {}
 
-def sync_backend(student_id, event_type):
+def _load_queue():
+    if not os.path.exists(QUEUE_FILE):
+        return []
+    try:
+        with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def _save_queue(items):
+    try:
+        with open(QUEUE_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=2)
+    except Exception as e:
+        print(f"  [!] Queue write error: {e}")
+
+def _post_event(event_obj):
+    payload = json.dumps(event_obj).encode("utf-8")
+    req = urllib.request.Request(
+        BACKEND_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        return resp.status == 200
+
+def flush_offline_queue():
+    with _queue_lock:
+        queued = _load_queue()
+        if not queued:
+            return
+        remaining = []
+        sent_count = 0
+        for idx, ev in enumerate(queued):
+            try:
+                if _post_event(ev):
+                    sent_count += 1
+                else:
+                    remaining = queued[idx:]
+                    break
+            except Exception:
+                remaining = queued[idx:]
+                break
+        _save_queue(remaining)
+        if sent_count > 0:
+            print(f"  [SYNC] Flushed {sent_count} queued offline event(s) to Laptop Backend! (Remaining: {len(remaining)})")
+
+def _queue_sync_loop():
+    while True:
+        time.sleep(10)
+        flush_offline_queue()
+
+def sync_backend(student_id, event_type, exact_timestamp):
+    event_obj = {
+        "student_id": student_id,
+        "event_type": event_type,
+        "device_id": "GATE_PI4",
+        "timestamp": exact_timestamp,
+    }
     def _worker():
         try:
-            payload = json.dumps({
-                "student_id": student_id,
-                "event_type": event_type,
-                "device_id": "GATE_PI4"
-            }).encode('utf-8')
-            req = urllib.request.Request(BACKEND_URL, data=payload, headers={'Content-Type': 'application/json'}, method='POST')
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                pass
+            _post_event(event_obj)
             print(f"  [>] Synced {event_type} to Laptop Backend & Dispatched SMS!")
+            flush_offline_queue()
         except Exception as e:
-            print(f"  [!] Note: Backend sync ({e})")
+            with _queue_lock:
+                queued = _load_queue()
+                queued.append(event_obj)
+                _save_queue(queued)
+                total = len(queued)
+            print(f"  [OFFLINE BUFFER] Backend unreachable ({e}). Saved locally! (Queue: {total})")
     threading.Thread(target=_worker, daemon=True).start()
+
+threading.Thread(target=_queue_sync_loop, daemon=True).start()
 
 print("\n" + "=" * 50)
 print("  EduTrackAI Gate Station is ONLINE!")
+print("  Offline Resilience Buffer: ENABLED")
 print("  Press Ctrl+C to stop.")
 print("=" * 50 + "\n")
 
@@ -59,7 +123,9 @@ try:
     while True:
         card_id, _ = reader.read()
         hex_id = f"{card_id:X}"
-        now_str = datetime.now().strftime("%I:%M %p")
+        now_dt = datetime.now()
+        now_str = now_dt.strftime("%I:%M %p")
+        exact_ts = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         
         # Identify student from card (Clean first name: Rahul / Priya)
         if "745F" in hex_id or "3123" in str(card_id):
@@ -96,8 +162,8 @@ try:
         # 2. Update physical 16x2 LCD screen and KEEP IT DISPLAYED
         show_on_screen(line1_text, line2_text)
         
-        # 3. Sync to laptop backend (triggers SMS alert if exit)
-        sync_backend(student_id, event_type)
+        # 3. Sync to laptop backend (or buffer offline if unreachable)
+        sync_backend(student_id, event_type, exact_ts)
         
         # 4. Debounce pause so card can be lifted
         time.sleep(2.0)
